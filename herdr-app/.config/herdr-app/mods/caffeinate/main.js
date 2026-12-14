@@ -59,6 +59,15 @@ async function scan() {
   return out;
 }
 
+// The chip row is as wide as its chips, so they stay against the right edge when one resizes.
+function fitChips(view, cx) {
+  const row = find(layout(), "chips-row"), col = find(layout(), "chips");
+  const sum = (row?.children ?? []).reduce((s, c) => s + (c.size?.px ?? 0), 0);
+  if (!col || !sum || col.size?.px === sum || view.chips === sum) return;
+  view.chips = sum;
+  cx.timer.after(1, () => run("layout.resize", { id: "chips", px: sum }));
+}
+
 export default class Caffeinate extends View {
   init(_props, cx) {
     if (!props()?.compact) {
@@ -166,6 +175,7 @@ export default class Caffeinate extends View {
       this.want = want;
       cx.timer.after(1, () => run("layout.resize", { id: "caffeinate-chip", px: want }));
     }
+    fitChips(this, cx);
     return h_flex().id("caffeinate-chip").size_full().items_center().justify_start()
       .child(h_flex().id("caffeinate-chip-btn").max_w_full().h(26).px(8).gap(5).items_center().rounded(6).text_size(12)
         .bg(on ? t.selected : t.chrome).text_color(on ? t.foreground : t.muted)
