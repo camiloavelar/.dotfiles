@@ -198,10 +198,14 @@ echo "claude worktree sync:"
 claude_dir="$HOME/.claude"
 sync_hook="$claude_dir/hooks/herdr-worktree-sync.sh"
 link "$repo/claude/herdr-worktree-sync.sh" "$sync_hook"
+# Tells the session running a superpowers plan to write the ledger's
+# "Task N: complete" line it skipped, which is what herdr-app's Tasks reads.
+ledger_hook="$claude_dir/hooks/herdr-ledger-guard.sh"
+link "$repo/claude/herdr-ledger-guard.sh" "$ledger_hook"
 
 settings="$claude_dir/settings.json"
 [[ -e $settings ]] || echo '{}' >"$settings"
-merged=$(jq --arg cmd "bash \"$sync_hook\"" '
+hook_defs='
     def add_hook($event; $matcher; $mode; $timeout):
         "\($cmd) \($mode)" as $c
         | if any(.hooks[$event][]?.hooks[]?; .command == $c) then .
@@ -214,7 +218,8 @@ merged=$(jq --arg cmd "bash \"$sync_hook\"" '
         | if .hooks[$event] == null then .
           else .hooks[$event] |= map(select(all(.hooks[]?; .command != $c)))
             | if .hooks[$event] == [] then del(.hooks[$event]) else . end
-          end;
+          end;'
+merged=$(jq --arg cmd "bash \"$sync_hook\"" "$hook_defs"'
     drop_hook("WorktreeCreate"; "create")
     | drop_hook("WorktreeRemove"; "remove")
     | add_hook("PreToolUse"; "Bash"; "pre"; 10)
@@ -224,7 +229,10 @@ merged=$(jq --arg cmd "bash \"$sync_hook\"" '
     | add_hook("SessionStart"; null; "sync"; 30)
     | add_hook("SubagentStart"; null; "sync"; 30)
     | add_hook("SubagentStop"; null; "sync"; 30)
-' "$settings")
+' "$settings" | jq --arg cmd "bash \"$ledger_hook\"" "$hook_defs"'
+    add_hook("PostToolUse"; "Bash"; "commit"; 10)
+    | add_hook("Stop"; null; "stop"; 10)
+')
 if [[ $merged == "$(jq . "$settings")" ]]; then
     echo "  ok       $settings"
 else
