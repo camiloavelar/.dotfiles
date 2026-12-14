@@ -237,7 +237,7 @@ export default class EasBuilds extends View {
       this.want = want;
       cx.timer.after(1, () => run("layout.resize", { id: "eas-chip", px: want }));
     }
-    return h_flex().id("eas-chip").size_full().items_center().justify_start().bg(t.chrome).border_b(1).border_color(t.border)
+    return h_flex().id("eas-chip").size_full().items_center().justify_start()
       .child(h_flex().id("eas-chip-btn").max_w_full().h(26).px(8).gap(5).items_center().rounded(6).text_size(12)
         .bg(on ? t.selected : t.chrome).text_color(on || running ? t.foreground : t.muted)
         .hover((s) => s.bg(t.hover)).on_click(() => this.togglePanel())

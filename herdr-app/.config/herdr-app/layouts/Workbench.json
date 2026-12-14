@@ -79,7 +79,7 @@
           "id": "tabbar",
           "type": "row",
           "size": {
-            "px": 42
+            "px": 46
           },
           "resizable": false,
           "children": [
@@ -95,60 +95,85 @@
               "window_drag": true
             },
             {
-              "id": "eas-chip",
-              "type": "block",
-              "content": {
-                "mod": "eas-builds",
-                "props": {
-                  "compact": true
-                }
-              },
+              "id": "chips",
+              "type": "column",
               "size": {
-                "px": 120
+                "px": 324
               },
-              "window_drag": true
-            },
-            {
-              "id": "tasks-chip",
-              "type": "block",
-              "content": {
-                "mod": "tasks",
-                "props": {
-                  "compact": true
+              "resizable": false,
+              "children": [
+                {
+                  "id": "chips-top",
+                  "type": "row",
+                  "size": {
+                    "px": 11
+                  },
+                  "children": []
+                },
+                {
+                  "id": "chips-row",
+                  "type": "row",
+                  "resizable": false,
+                  "children": [
+                    {
+                      "id": "eas-chip",
+                      "type": "block",
+                      "content": {
+                        "mod": "eas-builds",
+                        "props": {
+                          "compact": true
+                        }
+                      },
+                      "size": {
+                        "px": 120
+                      },
+                      "window_drag": true
+                    },
+                    {
+                      "id": "tasks-chip",
+                      "type": "block",
+                      "content": {
+                        "mod": "tasks",
+                        "props": {
+                          "compact": true
+                        }
+                      },
+                      "size": {
+                        "px": 70
+                      },
+                      "window_drag": true
+                    },
+                    {
+                      "id": "caffeinate-chip",
+                      "type": "block",
+                      "content": {
+                        "mod": "caffeinate",
+                        "props": {
+                          "compact": true
+                        }
+                      },
+                      "size": {
+                        "px": 42
+                      },
+                      "window_drag": true
+                    },
+                    {
+                      "id": "pomodoro-chip",
+                      "type": "block",
+                      "size": {
+                        "px": 92
+                      },
+                      "window_drag": true,
+                      "content": {
+                        "mod": "pomodoro",
+                        "props": {
+                          "compact": true
+                        }
+                      }
+                    }
+                  ]
                 }
-              },
-              "size": {
-                "px": 70
-              },
-              "window_drag": true
-            },
-            {
-              "id": "caffeinate-chip",
-              "type": "block",
-              "content": {
-                "mod": "caffeinate",
-                "props": {
-                  "compact": true
-                }
-              },
-              "size": {
-                "px": 42
-              },
-              "window_drag": true
-            },
-            {
-              "id": "pomodoro-chip",
-              "type": "block",
-              "size": {
-                "px": 92
-              },
-              "window_drag": true,
-              "content": {
-                "mod": "pomodoro",
-                "props": {
-                  "compact": true
-                }
-              }
+              ]
             }
           ]
         },
@@ -157,33 +182,50 @@
           "type": "row",
           "children": [
             {
-              "id": "main",
-              "type": "block",
-              "content": {
-                "tab": "active",
-                "pane": {
-                  "header": {
-                    "content": {
-                      "mod": "pane"
-                    },
-                    "reveal": "always",
-                    "height": 30,
-                    "position": "top"
+              "id": "sheet",
+              "type": "row",
+              "background": "background",
+              "corners": {
+                "radii": [
+                  11,
+                  11,
+                  11,
+                  11
+                ],
+                "outside": "chrome"
+              },
+              "children": [
+                {
+                  "id": "main",
+                  "type": "block",
+                  "content": {
+                    "tab": "active",
+                    "pane": {
+                      "gap": 1,
+                      "background": "background",
+                      "border": {
+                        "width": 1,
+                        "color": "background"
+                      },
+                      "focus": {
+                        "width": 1,
+                        "color": "accent"
+                      },
+                      "focus_lone": false,
+                      "veil": 0.15,
+                      "lone": true,
+                      "header": {
+                        "content": {
+                          "mod": "sheet-pane"
+                        },
+                        "program_background": true,
+                        "height": 32
+                      }
+                    }
                   },
-                  "background": "background",
-                  "border": {
-                    "width": 1,
-                    "color": "border"
-                  },
-                  "focus": {
-                    "width": 1,
-                    "color": "accent"
-                  },
-                  "radius": 10,
-                  "gap": 8,
-                  "lone": true
+                  "background": "border"
                 }
-              }
+              ]
             },
             {
               "id": "panel",
@@ -267,10 +309,26 @@
               "min": 280,
               "max": 900,
               "hidden": true
+            },
+            {
+              "id": "sheet-right-margin",
+              "type": "row",
+              "size": {
+                "px": 8
+              },
+              "children": []
             }
           ],
-          "padding": 8,
-          "gap": 8
+          "gap": 8,
+          "resizable": true
+        },
+        {
+          "id": "work-bottom",
+          "type": "row",
+          "size": {
+            "px": 8
+          },
+          "children": []
         },
         {
           "id": "status-row",
@@ -305,15 +363,11 @@
       "resizable": false
     }
   ],
-  "background": "canvas",
+  "background": "chrome",
   "terminal_padding": [
-    14,
-    12
+    6,
+    18
   ],
-  "divider": {
-    "width": 1,
-    "color": "border"
-  },
   "titlebar": "none",
   "traffic_lights": [
     12,
