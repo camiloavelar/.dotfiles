@@ -838,8 +838,8 @@ export default class Tasks extends View {
         .when(open, (el) => el.child(this.detail(t, `step-md-${st.key}`, this.stepMarkdown(st))));
     };
     // One list, oldest turn first: each turn is its prompt, its steps and, once over, what it took.
-    // The current turn fills the view (its prompt at the top, earlier turns a scroll up), so it is
-    // at least as tall as the view; the empty last item is what the list scrolls to.
+    // The current turn fills the view (its prompt at the top, earlier turns a scroll up): with the
+    // last item, the list's bottom margin and what it scrolls to, it is as tall as the view.
     const out = [], now = [];
     const turns = [...act.turns, { key: "now", prompt: act.prompt, at: act.turn.at, endAt: act.lastAt, steps: act.steps,
       count: act.turn.steps, errors: act.turn.errors, seen: act.turn.seen, now: true }];
@@ -851,15 +851,15 @@ export default class Tasks extends View {
           .when(Boolean(tn.at), (el) => el.child(clock(tn.at))))
         .child(div().text_size(13).child(tn.prompt)));
       to.push(...tn.steps.map((st, i) => row(st, i, tn.steps, false)));
-      if (tn.count && !(tn.now && (working || blocked))) to.push(h_flex().mt(6).mb(tn.now ? 0 : 18).pt(8).px(4).gap(10).items_center()
+      if (tn.count && !(tn.now && (working || blocked))) to.push(h_flex().mt(6).mb(tn.now ? 0 : 4).pt(8).px(4).gap(10).items_center()
         .border_t(1).border_color(t.border).text_size(11).text_color(t.muted)
         .child(div().flex_1().child(`${tn.count}${tn.seen ? "" : "+"} step${tn.count === 1 && tn.seen ? "" : "s"}`))
         .child(tn.errors ? div().text_color(t.blocked).child(`${tn.errors} failed`)
           : h_flex().gap(4).items_center().text_color(t.done).child(svg(WC("check")).size(11)).child("no errors"))
         .when(Boolean(tn.at && tn.endAt), (el) => el.child(this.mono(div().text_size(10).text_color(t.dim)).child(fmtDur(tn.endAt - tn.at)))));
-      else if (!tn.now) to.push(div().h(18));
+      else if (!tn.now) to.push(div().h(4));
     }
-    out.push(v_flex().min_h(Math.max(0, this.scroll.viewport_size().height - 28)).children(now), div());
+    out.push(v_flex().pt(14).min_h(Math.max(0, this.scroll.viewport_size().height - 14)).children(now), div().h(14));
     return out;
   }
 
@@ -984,12 +984,14 @@ export default class Tasks extends View {
       .hover((s) => s.bg(t.hover)).on_click(() => run("layout.hide", { id: "panel" }))
       .child(svg("mods/pane/close.svg").size(12));
     const body = this.tab === "agents" ? this.renderAgents(t) : this.tab === "plan" ? this.renderPlan(t) : this.renderActivity(t);
-    // Activity follows its newest step: if the list was at its end (or shows another agent now), it goes to the new end.
+    // Activity follows its newest step: if the list was near its end, or shows another agent or a
+    // new turn now, it goes to the new end.
     const follow = this.tab === "activity", sc = this.scroll;
     if (follow && body.length) {
-      const atEnd = sc.offset().y + sc.viewport_size().height >= sc.content_size().height - 1;
-      if (atEnd || this.scrolled !== a?.address) sc.scroll_to_item(body.length - 1);
-      this.scrolled = a?.address;
+      const atEnd = sc.offset().y + sc.viewport_size().height >= sc.content_size().height - 32;
+      const shown = `${a?.address}:${this.act?.turn.at}`;
+      if (atEnd || this.scrolled !== shown) sc.scroll_to_item(body.length - 1);
+      this.scrolled = shown;
     }
     const where = a ? [a.space_name, branchOf(a)].filter(Boolean).join(" / ") : this.root ? basename(this.root) : "";
     const left = this.tab === "agents" ? `${list.length} agent${list.length === 1 ? "" : "s"}`
@@ -1010,7 +1012,7 @@ export default class Tasks extends View {
       .when(this.tab !== "agents" && Boolean(a), (el) => el.child(this.renderStrip(t)))
       .when(this.tab !== "agents" && Boolean(a) && a.address === this.pin && this.natural()?.address !== this.pin, (el) => el.child(this.renderPinned(t)))
       .child(v_flex().id(`tasks-body-${this.tab}`).flex_1().min_h(0).overflow_y_scrollbar()
-        .when(follow, (el) => el.track_scroll(sc)).p(14).children(body))
+        .when(follow, (el) => el.track_scroll(sc)).px(14).pt(14).when(!follow, (el) => el.pb(14)).children(body))
       .child(h_flex().flex_none().px(14).h(36).items_center().gap(8).border_t(1).border_color(t.border).text_size(11).text_color(t.muted)
         .child(div().flex_1().min_w(0).truncate().child(left))
         .when(Boolean(right), (el) => el.child(div().flex_none().text_color(this.tab === "agents" ? t.blocked : t.dim).child(right))));
