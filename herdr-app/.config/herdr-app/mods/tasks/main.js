@@ -2,17 +2,38 @@
 // Tasks come from the plan (docs/superpowers/plans/*.md, "### Task N: name", "- [ ]" steps);
 // done marks come from the SDD ledger (.superpowers/sdd/<plan>/progress.md, "Task N: complete ...",
 // or the older "- [x] Task N: ..." checklist). The plan is the one the followed Claude session
-// touched (found in its log); without one, the repo's latest plan shows as a collapsed line. Polls every 3s.
-// Above the plan: what the focused Claude agent is doing, from its session log
-// (terminal -> `hc get` pid -> ~/.claude/sessions/<pid>.json -> ~/.claude/projects/<slug>/<id>.jsonl).
+// touched (found in its log); without one, the repo's latest plan shows as a card. Polls every 3s.
+// The panel has three tabs. Activity: the followed Claude agent's turn as a timeline, from its session log
+// (terminal -> `hc get` pid -> ~/.claude/sessions/<pid>.json -> ~/.claude/projects/<slug>/<id>.jsonl),
+// and what the turn took once it stops. Plan: the plan above. Agents: every agent,
+// who needs you first; a click pins the panel to one.
 // props {panel: true}: side panel card. props {compact: true}: tab bar chip that opens the panel.
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, TextView } from "gpui-base";
-import { spaces, panes, focused, agents, exec, home, readTextFile, watchFolder, theme, props, layout, run, shared, setShared } from "herdr";
+import { spaces, panes, focused, agents, exec, home, readTextFile, watchFolder, theme, props, layout, run, shared, setShared, settings } from "herdr";
 
 const POLL_MS = 3000;
 const ICON = (n) => `mods/tasks/${n}.svg`;
-const SPINNER = "mods/workspace-chrome/spinner.svg";
+const WC = (n) => `mods/workspace-chrome/${n}.svg`;
+const SPINNER = WC("spinner");
+// Claude Code's spinner: its glyphs and its orange (lit: the highlight that runs along the verb).
+const GLYPHS = ["\u00b7", "\u2722", "\u2733", "\u2736", "\u273b", "\u273d", "\u273b", "\u2736", "\u2733", "\u2722"];
+const CLAUDE = "#d97757", CLAUDE_LIT = "#f7c4ac";
+const toolIcon = (name) => (name === "Bash" ? WC("terminal") : name === "Read" ? WC("file-text")
+  : /Edit|Write/.test(name) ? WC("square-pen") : /Grep|Glob|Search|Fetch/.test(name) ? WC("search")
+  : name === "Agent" || name === "Task" ? WC("layers") : name.includes("__") ? WC("server") : WC("square"));
+
+// "48s", "1m 52s", "1h 5m". `coarse` drops the seconds past a minute, for times that keep counting.
+const fmtDur = (ms, coarse = false) => {
+  const s = Math.max(0, Math.round(ms / 1000));
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return coarse || !(s % 60) ? `${Math.floor(s / 60)}m` : `${Math.floor(s / 60)}m ${s % 60}s`;
+  return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
+};
+const clock = (ts) => (ts ? new Date(ts).toTimeString().slice(0, 5) : "");
+const statusText = (a) => `${a.status === "blocked" ? "needs you" : a.status ?? ""}${a.since ? ` \u00b7 ${fmtDur(Date.now() - a.since, true)}` : ""}`;
+const paneOf = (a) => panes().find((p) => p.pane === a.pane) ?? null;
+const branchOf = (a) => paneOf(a)?.branch ?? spaces().find((s) => s.id === a.space)?.branch ?? null;
 
 function location() {
   const space = spaces().find((s) => s.active), f = focused();
@@ -41,11 +62,11 @@ function parsePlan(text) {
     const h1 = /^#\s+(.+)$/.exec(line);
     if (h1 && !title) title = h1[1].trim();
     const m = TASK_HEAD.exec(line);
-    if (m) { cur = { n: +m[1], name: m[2].trim() || `Task ${m[1]}`, steps: 0, checked: 0, body: [] }; tasks.push(cur); continue; }
+    if (m) { cur = { n: +m[1], name: m[2].trim() || `Task ${m[1]}`, steps: 0, checked: 0, items: [], body: [] }; tasks.push(cur); continue; }
     if (/^#{1,2}\s/.test(line)) cur = null; // a new top section ends the task
     if (cur) cur.body.push(line);
-    const s = /^\s*[-*]\s+\[([ xX])\]/.exec(line);
-    if (s && cur) { cur.steps++; if (s[1] !== " ") cur.checked++; }
+    const s = /^\s*[-*]\s+\[([ xX])\]\s*(.*)$/.exec(line);
+    if (s && cur) { cur.steps++; if (s[1] !== " ") cur.checked++; cur.items.push({ text: s[2], checked: s[1] !== " " }); }
   }
   for (const t of tasks) t.body = t.body.join("\n").trim();
   return { title, tasks };
@@ -170,7 +191,7 @@ async function load(root, want = null, active = null) {
   return { title, file: pick.plan, started: Boolean(pick.ledger), tasks };
 }
 
-const STEPS = 8; // activity rows shown
+const STEPS = 8; // activity rows shown until "earlier steps" is opened
 const plain = (l) => l.replace(/\*\*|__|`/g, "").replace(/^#+\s+/, "").replace(/^[-*]\s+/, "").replace(/\[([^\]]+)\]\([^)]+\)/g, "$1");
 const oneLine = (text, max = 160) => {
   const l = plain(String(text ?? "").split("\n").map((x) => x.trim()).find(Boolean) ?? "");
@@ -205,6 +226,12 @@ function taskOf(x) {
   return m ? +m[1] : null;
 }
 
+// Which SDD stage a task dispatch is: "Review Task 2 (spec)" -> spec, another review -> quality.
+function phaseOf(x) {
+  const d = String(x.input?.description ?? "");
+  return !/review/i.test(d) ? "implement" : /spec/i.test(d) ? "spec" : "quality";
+}
+
 const MAX_DETAIL = 4000;
 const clip = (text, max = MAX_DETAIL) => {
   const s = String(text ?? "");
@@ -230,8 +257,9 @@ function inputDetail(x) {
 const resultText = (r) => (typeof r.content === "string" ? r.content
   : Array.isArray(r.content) ? r.content.filter((c) => c.type === "text").map((c) => c.text).join("\n") : "");
 
-const KEEP = 40;               // steps kept per session (STEPS shown)
-const TAIL_BYTES = 512 * 1024; // how far back the first read of a log starts
+const KEEP = 40;               // steps kept per turn (STEPS shown)
+const TURNS = 10;              // earlier turns kept per session
+const TAIL_BYTES = 2 * 1024 * 1024; // how far back the first read of a log starts
 
 // UTF-8 length of a string, to advance a byte offset by what was read.
 function utf8Len(s) {
@@ -257,25 +285,41 @@ const userText = (d) => {
 function consume(st, d) {
   if (d.type === "queue-operation" && d.operation === "enqueue" && d.content) { st.prompt = oneLine(d.content); return; }
   if (d.isSidechain || !d.message) return;
-  const c = d.message.content;
+  const c = d.message.content, at = Date.parse(d.timestamp) || null, before = st.lastAt;
+  if (at) st.lastAt = at;
   if (d.type === "user") {
     const t = userText(d);
-    if (t) st.prompt = oneLine(t);
+    // A prompt starts a turn: the timeline and its counts are the turn's.
+    if (t) {
+      // The turn that ends here is kept, folded, above the new one.
+      if (st.steps.length && (st.turn.seen || st.turn.steps)) {
+        for (const s of st.steps) s.running = false;
+        st.turns.push({ key: `turn-${at}-${st.turns.length}`, prompt: st.turn.prompt, at: st.turn.at, endAt: before,
+          steps: st.steps, count: st.turn.steps, seen: st.turn.seen });
+        if (st.turns.length > TURNS) st.turns.shift();
+      }
+      st.prompt = oneLine(t, 400); st.steps = []; st.open = new Map();
+      st.turn = { at, steps: 0, errors: 0, seen: true, prompt: st.prompt };
+    }
     if (Array.isArray(c)) for (const x of c) {
       if (x.type !== "tool_result") continue;
       const s = st.open.get(x.tool_use_id);
-      if (s) { s.running = false; s.error = Boolean(x.is_error); s.output = resultText(x); st.open.delete(x.tool_use_id); }
+      if (s) {
+        s.running = false; s.error = Boolean(x.is_error); s.output = resultText(x); st.open.delete(x.tool_use_id);
+        if (at && s.at) s.ms = at - s.at;
+        if (s.error) st.turn.errors++;
+      }
     }
     return;
   }
   if (d.type !== "assistant" || !Array.isArray(c)) return;
   for (const x of c) {
-    if (x.type === "text" && x.text?.trim()) st.steps.push({ kind: "text", key: `${d.uuid}-${st.steps.length}`, text: oneLine(x.text), full: x.text });
+    if (x.type === "text" && x.text?.trim()) st.steps.push({ kind: "text", key: `${d.uuid}-${st.steps.length}`, text: oneLine(x.text, 280), full: x.text, at });
     if (x.type === "tool_use") {
       const n = taskOf(x);
-      if (n != null) st.lastTask = n;
-      const s = { kind: "tool", key: x.id, text: describe(x), detail: inputDetail(x), running: true, error: false, output: null };
-      st.steps.push(s); st.open.set(x.id, s);
+      if (n != null) { st.lastTask = n; st.lastPhase = phaseOf(x); }
+      const s = { kind: "tool", key: x.id, tool: x.name, text: describe(x), detail: inputDetail(x), running: true, error: false, output: null, at, ms: null };
+      st.steps.push(s); st.open.set(x.id, s); st.turn.steps++;
     }
   }
   if (st.steps.length > KEEP) {
@@ -335,13 +379,6 @@ function mention(found, d, base, seq) {
   return added;
 }
 
-// The Claude agent to follow: the focused terminal if it's one, else the first in the focused tab.
-function followed() {
-  const f = focused(), list = agents();
-  return list.find((a) => a.address === f?.terminal || a.address === f?.agent)
-    ?? list.find((a) => a.tab === f?.tab) ?? null;
-}
-
 async function sessionLog(address) {
   const g = await exec("hc", ["get", address, "--json"], { timeout: 5000 }).catch(() => null);
   if (g?.code !== 0) return null;
@@ -365,11 +402,42 @@ export default class Tasks extends View {
     this.sessions = new Map();  // sessionId -> incremental log state
     this.expanded = new Set(); this.reports = new Map(); // report path -> text
     this.showRepo = false;
+    this.tab = "activity"; this.pin = null; this.all = null; this.showAll = false; this.showTurns = false; this.phase = null;
     // The tab bar remembers each space's open panel, but only panels listed here.
     const panels = shared("workspace.panels");
     if (props()?.panel && Array.isArray(panels) && !panels.includes("tasks")) setShared("workspace.panels", [...panels, "tasks"]);
     this.refresh(cx);
     cx.timer.every(POLL_MS, (cx) => this.refresh(cx));
+  }
+
+  // The agent to follow: the one pinned in the Agents tab, else the focused terminal if it's one,
+  // else the first in the focused tab.
+  followed() {
+    const f = focused(), list = agents();
+    return (this.pin && list.find((a) => a.address === this.pin))
+      || list.find((a) => a.address === f?.terminal || a.address === f?.agent)
+      || list.find((a) => a.tab === f?.tab) || null;
+  }
+
+  // Every agent for the Agents tab, who needs you first: its last step and, for a Claude agent
+  // on a plan, each task's state.
+  async overview() {
+    const out = [];
+    for (const a of agents()) {
+      const row = { a, line: null, states: null };
+      if (a.app === "claude-code") {
+        try {
+          const st = await this.sessionOf(a);
+          row.line = st?.steps[st.steps.length - 1]?.text ?? st?.prompt ?? null;
+          const want = st && (await this.sessionPlan(st));
+          const d = want && (await load(repoOf(want.plan ?? want.dir), want, st.lastTask));
+          if (d?.tasks?.length) row.states = d.tasks.map((x) => x.state);
+        } catch {}
+      }
+      out.push(row);
+    }
+    const rank = { blocked: 0, working: 1, done: 2, idle: 3 };
+    return out.sort((x, y) => (rank[x.a.status] ?? 4) - (rank[y.a.status] ?? 4));
   }
 
   // Coalesced: a refresh asked for while one runs runs once more after it.
@@ -380,14 +448,17 @@ export default class Tasks extends View {
     cx.spawn(async (cx) => {
       const panel = Boolean(props()?.panel);
       // Everything is computed first and swapped in at once, so a redraw never sees half a state.
-      const next = { agent: null, session: null, act: null, data: null, repoPlan: null, note: null, root: null };
+      const next = { agent: null, session: null, act: null, data: null, repoPlan: null, note: null, root: null, phase: null, all: this.all };
       try {
         await this.follow(next, panel);
         const st = next.session && this.sessions.get(next.session.sessionId);
         // The plan this session touched, wherever its repo is.
         const want = st ? await this.sessionPlan(st) : null;
         next.data = want ? await load(repoOf(want.plan ?? want.dir), want, st.lastTask) : null;
-        const cwd = location();
+        next.phase = st?.lastPhase ?? null;
+        if (panel && this.tab === "agents") next.all = await this.overview();
+        // A pinned agent's folder, not the focused one's.
+        const cwd = (next.agent?.address === this.pin && paneOf(next.agent)?.cwd) || location();
         next.root = cwd ? await this.repoRoot(cwd) : null;
         if (panel && !next.data) {
           // Fallback: the repo's newest plan, shown collapsed.
@@ -416,9 +487,11 @@ export default class Tasks extends View {
   signature() {
     const plan = (d) => d && [d.file, d.title, d.started, d.tasks.map((x) => `${x.n}${x.state}${x.checked}`).join(",")];
     return JSON.stringify([
-      this.agent && [this.agent.address, this.agent.status, this.agent.title, this.agent.app],
-      this.act && [this.act.prompt, this.act.spinner, this.act.steps.map((x) => [x.key, x.text, x.running, x.error, x.output?.length])],
-      plan(this.data), plan(this.repoPlan), this.note, this.root,
+      this.agent && [this.agent.address, statusText(this.agent), this.agent.title, this.agent.app],
+      this.act && [this.act.prompt, this.act.spinner, this.act.turn, this.act.turns.map((x) => x.key), this.act.steps.map((x) => [x.key, x.text, x.running, x.error, x.output?.length, x.ms,
+        x.running && x.at ? fmtDur(Date.now() - x.at, true) : 0])],
+      plan(this.data), plan(this.repoPlan), this.note, this.root, this.phase,
+      this.all?.map((r) => [r.a.address, statusText(r.a), r.a.title, r.line, r.states?.join()]),
     ]);
   }
 
@@ -468,7 +541,8 @@ export default class Tasks extends View {
       if (!path) return null;
       const base = (s.cwd && (await this.repoRoot(s.cwd))) || s.cwd || home();
       st = { sessionId: s.sessionId, path, base, offset: null, steps: [], open: new Map(), prompt: null,
-        found: new Map(), seq: 0, planDirty: true, want: null, lastTask: null };
+        found: new Map(), seq: 0, planDirty: true, want: null, lastTask: null, lastPhase: null,
+        turn: { at: null, steps: 0, errors: 0, seen: false, prompt: null }, lastAt: null, turns: [] };
       this.sessions.set(s.sessionId, st);
     }
     await this.readNew(st);
@@ -496,20 +570,24 @@ export default class Tasks extends View {
 
   // The followed agent, its session and (with `withActivity`) its last steps, into `next`.
   async follow(next, withActivity) {
-    const a = followed();
+    const a = this.followed();
     next.agent = a;
     if (!a || a.app !== "claude-code") return;
     const st = await this.sessionOf(a);
     if (!st) return;
     next.session = { sessionId: st.sessionId, path: st.path };
     if (!withActivity) return;
-    next.act = { prompt: st.prompt, steps: st.steps.slice(-STEPS), spinner: null };
+    next.act = { prompt: st.prompt, steps: st.steps.slice(), spinner: null, turn: { ...st.turn }, lastAt: st.lastAt, turns: st.turns.slice() };
     // Claude Code's own spinner line ("✢ Proofing… (1m 6s · ↓ 6.2k tokens)"), from the screen.
     if (a.status === "working") {
       const sc = await exec("hc", ["read", a.address, "--lines", "40"], { timeout: 5000 }).catch(() => null);
       for (const l of (sc?.stdout ?? "").split("\n").reverse()) {
         const m = /^\s*\S\s+([A-Z][^\s(]*…)\s*(?:\(([^)]*)\))?/.exec(l);
-        if (m) { next.act.spinner = { verb: m[1], info: (m[2] ?? "").split(" · ").slice(0, 2).join(" · ") }; break; }
+        if (m) {
+          const parts = (m[2] ?? "").split(" · ").map((x) => x.trim());
+          next.act.spinner = { verb: m[1], time: parts.find((x) => /^\d+[hms]( \d+[ms])?$/.test(x)) ?? null, tokens: parts.find((x) => /tokens/.test(x)) ?? null };
+          break;
+        }
       }
     }
   }
@@ -522,14 +600,15 @@ export default class Tasks extends View {
     if (!size || size === st.offset) return;
     let skipFirst = false;
     if (st.offset == null || size < st.offset) {
-      st.steps = []; st.open = new Map(); st.found = new Map(); st.seq = 0; st.planDirty = true; st.lastTask = null;
+      st.steps = []; st.open = new Map(); st.found = new Map(); st.seq = 0; st.planDirty = true; st.lastTask = null; st.lastPhase = null;
+      st.turn = { at: null, steps: 0, errors: 0, seen: false, prompt: null }; st.lastAt = null; st.turns = [];
       // Plan paths, and agent dispatches naming a task (the last one is the task in progress).
       const g = await exec("grep", ["-E", "superpowers/(plans/|sdd)|Task [0-9]", st.path], { timeout: 10000 }).catch(() => null);
       for (const line of (g?.stdout ?? "").split("\n")) {
         let d; try { d = JSON.parse(line); } catch { continue; }
         mention(st.found, d, st.base, st.seq++);
         if (d.type === "assistant" && !d.isSidechain && Array.isArray(d.message?.content)) {
-          for (const x of d.message.content) if (x.type === "tool_use") { const n = taskOf(x); if (n != null) st.lastTask = n; }
+          for (const x of d.message.content) if (x.type === "tool_use") { const n = taskOf(x); if (n != null) { st.lastTask = n; st.lastPhase = phaseOf(x); } }
         }
       }
       const lp = await exec("grep", ["-F", "\"type\":\"last-prompt\"", st.path], { timeout: 10000 }).catch(() => null);
@@ -597,7 +676,7 @@ export default class Tasks extends View {
 
   // The expanded part under a row: markdown, selectable.
   detail(t, id, md) {
-    return div().ml(24).mt(4).mb(6).p(10).rounded(6).bg(t.surface).border_1().border_color(t.border)
+    return div().ml(34).mt(2).mb(8).p(10).rounded(6).bg(t.surface).border_1().border_color(t.border)
       .text_size(12).text_color(t.foreground)
       .child(TextView.markdown(id, md).selectable(true));
   }
@@ -635,7 +714,7 @@ export default class Tasks extends View {
 
   render(cx) {
     // A switch of agent or folder (another space, tab or pane) refreshes now, not on the next tick.
-    const key = `${followed()?.address ?? ""}|${location() ?? ""}`;
+    const key = `${this.followed()?.address ?? ""}|${location() ?? ""}`;
     if (key !== this.followKey) {
       if (this.followKey !== undefined) cx.timer.after(1, (cx) => this.refresh(cx));
       this.followKey = key;
@@ -660,94 +739,277 @@ export default class Tasks extends View {
         .child(total ? `${done}/${total}` : "Tasks"));
   }
 
-  renderAgent(t) {
+  mono(el) {
+    const f = settings()?.font_family;
+    return f ? el.font_family(f) : el;
+  }
+
+  indicator(t, a) {
+    return a.status === "working" ? svg(SPINNER).flex_none().size(11).text_color(t.working).spin(900)
+      : div().flex_none().size(7).rounded(4).bg(t[a.status] ?? t.muted);
+  }
+
+  // One segment per task: done, working, or still to do.
+  bar(t, states, h = 6) {
+    return h_flex().gap(3).children(states.map((s) => div().flex_1().h(h).rounded(2)
+      .bg(s === "done" ? t.done : s === "working" ? t.working : t.border)));
+  }
+
+  setTab(tab, cx) {
+    this.tab = tab;
+    cx.notify();
+    if (tab === "agents") this.refresh(cx);
+  }
+
+  // Claude Code's spinner, redrawn natively: the glyph cycling and a highlight running along the
+  // verb (each letter has a lit copy over it that shows only on its frames).
+  glyph() {
+    return div().flex_none().w(10).text_color(CLAUDE).frames(GLYPHS, 120);
+  }
+
+  shimmer(verb) {
+    const chars = [...verb], n = chars.length + 10;
+    return h_flex().children(chars.map((c, i) => div().relative().text_color(CLAUDE).child(c)
+      .child(div().absolute().top_0().left_0().text_color(CLAUDE_LIT)
+        .frames(Array.from({ length: n }, (_, f) => (Math.abs(f - i) <= 1 ? c : "")), 70))));
+  }
+
+  // Who the Activity and Plan tabs are about.
+  renderStrip(t) {
+    const a = this.agent, branch = branchOf(a);
+    // While it works: Claude Code's own spinner line (its verb, time and tokens).
+    const sp = a.status === "working" ? this.act?.spinner : null;
+    return h_flex().flex_none().px(14).py(8).gap(8).items_center().border_b(1).border_color(t.border).bg(t.surface)
+      .child(this.indicator(t, a))
+      .child(div().flex_1().min_w(0).truncate().font_semibold().child(a.title || a.tab_name || a.address))
+      .when(Boolean(branch), (el) => el.child(this.mono(div().flex_none().max_w(170).truncate().px(6).py(1).rounded(4)
+        .border_1().border_color(t.border).text_size(10).text_color(t.muted)).child(branch ?? "")))
+      .when(this.pin === a.address, (el) => el.child(h_flex().id("unpin").flex_none().size(20).items_center().justify_center().rounded(5)
+        .text_color(t.muted).hover((s) => s.bg(t.hover))
+        .on_click((_e, cx) => { this.pin = null; cx.notify(); this.refresh(cx); })
+        .child(svg(WC("pin-off")).size(12))))
+      .child(sp ? h_flex().flex_none().gap(6).items_center().text_size(11)
+          .child(h_flex().gap(5).items_center().child(this.glyph()).child(this.shimmer(sp.verb)))
+          .when(Boolean(sp.time || sp.tokens), (el) => el.child(div().text_color(t.muted).child([sp.time, sp.tokens].filter(Boolean).join(" \u00b7 "))))
+        : div().flex_none().text_size(11).text_color(t[a.status] ?? t.muted).child(statusText(a)));
+  }
+
+  // The turn as a timeline: the prompt, each step with its tool and time, and, once the agent
+  // stops, what the turn took.
+  renderActivity(t) {
     const a = this.agent, act = this.act;
-    const color = t[a.status] ?? t.muted;
-    const live = (st) => st.running && a.status === "working";
-    const step = (st) => {
-      const open = this.expanded.has(st.key);
+    const say = (text) => [div().text_color(t.dim).child(text)];
+    if (!a) return say("No agent in this tab");
+    if (a.app !== "claude-code") return say(`${a.program?.name ?? a.app ?? "Agent"}: activity is only read for Claude Code`);
+    if (!act) return say("No session log found");
+    const working = a.status === "working", blocked = a.status === "blocked";
+    const turn = act.steps;
+    const hidden = this.showAll ? 0 : Math.max(0, turn.length - STEPS);
+    const shown = hidden ? turn.slice(-STEPS) : turn;
+    const box = (inner) => h_flex().flex_none().size(20).mt(3).rounded(5).bg(t.raised).items_center().justify_center().child(inner);
+    const rail = (mark, line) => v_flex().flex_none().w(20).items_center().child(mark)
+      .when(line, (el) => el.child(div().flex_1().w(1).mt(3).bg(t.border)));
+    const row = (st, i, list, tail) => {
+      const open = this.expanded.has(st.key), text = st.kind === "text";
+      const live = st.running && working, wait = st.running && blocked;
+      const mark = text ? div().flex_none().size(7).mt(9).rounded(4).bg(t.foreground)
+        : box(live ? svg(SPINNER).size(11).text_color(t.working).spin(900)
+          : wait ? div().size(7).rounded(4).bg(t.blocked)
+          : svg(toolIcon(st.tool ?? "")).size(11).text_color(st.error ? t.blocked : t.muted));
+      const time = text ? "" : st.ms != null ? fmtDur(st.ms) : (live || wait) && st.at ? fmtDur(Date.now() - st.at, true) : "";
       return v_flex().id(`step-${st.key}`)
-        .child(h_flex().id(`step-row-${st.key}`).min_h(22).py(2).px(4).gap(8).items_start().rounded(5)
+        .child(div().id(`step-row-${st.key}`).flex().flex_row().items_stretch().gap(10).px(4).rounded(5)
           .hover((h) => h.bg(t.hover)).on_click((_e, cx) => this.toggle(st.key, cx))
-          .child(div().flex_none().w(14).pt(1).child(
-            st.kind === "text" ? div().pl(3).text_color(t.dim).child("\u203a")
-              : live(st) ? svg(SPINNER).size(12).text_color(t.working).spin(900)
-              : div().size(6).mt(4).ml(3).rounded(3).bg(st.error ? t.blocked : t.dim)))
-          .child(div().flex_1().min_w(0).text_size(12)
-            .text_color(live(st) ? t.foreground : st.error ? t.blocked : t.muted)
-            .when(st.kind === "text", (el) => el.italic())
-            .when(!open, (el) => el.truncate())
-            .child(st.text)))
+          .child(rail(mark, i < list.length - 1 || tail))
+          .child(div().flex_1().min_w(0).pt(text ? 3 : 4).pb(text ? 10 : 8).text_size(text ? 13 : 12)
+            .text_color(text || live || wait ? t.foreground : st.error ? t.blocked : t.muted)
+            .child(wait ? `Waiting for you: ${st.text}` : st.text))
+          .when(Boolean(time), (el) => el.child(this.mono(div().flex_none().pt(5).text_size(10)
+            .text_color(live ? t.working : wait ? t.blocked : t.dim)).child(time))))
         .when(open, (el) => el.child(this.detail(t, `step-md-${st.key}`, this.stepMarkdown(st))));
     };
-    const busy = a.status === "working" && !(act?.steps ?? []).some(live);
-    return v_flex().pb(14).mb(12).border_b(1).border_color(t.border)
-      .child(h_flex().pb(6).gap(6).items_center()
-        .child(div().text_size(11).font_semibold().text_color(t.dim).child("AGENT"))
-        .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.muted).child(a.title || a.tab_name || a.address))
-        .child(div().size(6).rounded(3).bg(color))
-        .child(div().text_size(11).text_color(color).child(a.status ?? "")))
-      .when(a.app !== "claude-code", (el) => el.child(div().text_size(12).text_color(t.dim).child(`${a.program?.name ?? a.app ?? "Agent"}: activity is only read for Claude Code`)))
-      .when(a.app === "claude-code" && !act, (el) => el.child(div().text_size(12).text_color(t.dim).child("No session log found")))
-      .when(Boolean(act?.prompt), (el) => el.child(div().pb(6).text_size(12).text_color(t.muted).child(`\u203a ${act.prompt}`)))
-      .children((act?.steps ?? []).map(step))
-      .when(busy, (el) => el.child(h_flex().min_h(22).py(2).px(4).gap(8).items_center()
-        .child(div().flex_none().w(14).child(svg(SPINNER).size(12).text_color(t.working).spin(900)))
-        .child(div().text_size(12).text_color(t.foreground).child(act?.spinner?.verb ?? "Working\u2026"))
-        .when(Boolean(act?.spinner?.info), (el) => el.child(div().text_size(11).text_color(t.dim).child(act.spinner.info)))));
+    const out = [];
+    const chevron = (open) => h_flex().flex_none().w(20).justify_center().child(svg(WC(open ? "chevron-down" : "chevron-right")).size(12));
+    // Earlier turns: one line, opening to a line per turn, each opening to its steps.
+    if (act.turns.length) {
+      out.push(h_flex().id("turns").min_h(24).px(4).mb(this.showTurns ? 2 : 8).gap(10).items_center().rounded(5)
+        .text_size(11).text_color(t.dim).hover((h) => h.bg(t.hover))
+        .on_click((_e, cx) => { this.showTurns = !this.showTurns; cx.notify(); })
+        .child(chevron(this.showTurns))
+        .child(`${act.turns.length} earlier turn${act.turns.length === 1 ? "" : "s"}`));
+      if (this.showTurns) {
+        for (const tn of act.turns) {
+          const open = this.expanded.has(tn.key);
+          out.push(h_flex().id(tn.key).min_h(26).px(4).gap(10).items_center().rounded(5).hover((h) => h.bg(t.hover))
+            .on_click((_e, cx) => this.toggle(tn.key, cx))
+            .child(chevron(open).text_color(t.dim))
+            .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(tn.prompt ?? "Earlier steps"))
+            .child(div().flex_none().text_size(11).text_color(t.dim).child(`${tn.count}${tn.seen ? "" : "+"} steps`))
+            .when(Boolean(tn.at), (el) => el.child(this.mono(div().flex_none().text_size(10).text_color(t.dim)).child(clock(tn.at)))));
+          if (open) out.push(v_flex().pl(10).pb(6).children(tn.steps.map((st, i) => row(st, i, tn.steps, false))));
+        }
+        out.push(div().h(8));
+      }
+    }
+    if (act.prompt) out.push(v_flex().mb(10).px(12).py(9).gap(3).rounded(8).bg(t.surface).border_1().border_color(t.border)
+      .child(h_flex().gap(8).text_size(10).text_color(t.dim)
+        .child(div().font_semibold().child("YOU"))
+        .when(Boolean(act.turn.at), (el) => el.child(clock(act.turn.at))))
+      .child(div().text_size(13).child(act.prompt)));
+    if (turn.length > STEPS) out.push(h_flex().id("earlier").min_h(24).px(4).mb(4).gap(10).items_center().rounded(5)
+      .text_size(11).text_color(t.dim).hover((h) => h.bg(t.hover))
+      .on_click((_e, cx) => { this.showAll = !this.showAll; cx.notify(); })
+      .child(chevron(this.showAll))
+      .child(this.showAll ? `Show only the last ${STEPS} steps` : `${hidden} earlier steps in this turn`));
+    out.push(...shown.map((st, i) => row(st, i, shown, false)));
+    // Once the agent stops: what the turn took.
+    if (!working && !blocked && act.turn.steps) out.push(h_flex().mt(6).pt(8).px(4).gap(10).items_center().border_t(1).border_color(t.border)
+      .text_size(11).text_color(t.muted)
+      .child(div().flex_1().child(`${act.turn.steps}${act.turn.seen ? "" : "+"} step${act.turn.steps === 1 && act.turn.seen ? "" : "s"}`))
+      .child(act.turn.errors ? div().text_color(t.blocked).child(`${act.turn.errors} failed`)
+        : h_flex().gap(4).items_center().text_color(t.done).child(svg(WC("check")).size(11)).child("no errors"))
+      .when(Boolean(act.turn.at && act.lastAt), (el) => el.child(this.mono(div().text_size(10).text_color(t.dim)).child(fmtDur(act.lastAt - act.turn.at)))));
+    return out;
+  }
+
+  renderPlan(t) {
+    const d = this.data, rp = d ? null : this.repoPlan, a = this.agent;
+    const row = (plan) => {
+      const nextN = plan.tasks.find((x) => x.state === "pending")?.n;
+      return (task) => {
+        const key = `task-${plan.file}-${task.n}`, open = this.expanded.has(key);
+        const click = (_e, cx) => this.toggle(key, cx, task.report);
+        const more = (el) => el.when(open, (el) => el.child(this.detail(t, `${key}-md`, this.taskMarkdown(task))));
+        if (task.state === "working") {
+          const items = task.items ?? [];
+          const phases = plan === d && d.started && this.phase ? [["implement", "Implement"], ["spec", "Spec review"], ["quality", "Quality review"]] : [];
+          return more(v_flex().id(key).my(6).p(12).gap(10).rounded(8).bg(t.surface).border_1().border_color(t.working)
+            .child(h_flex().id(`${key}-row`).gap(10).items_center().on_click(click)
+              .child(svg(SPINNER).flex_none().size(15).text_color(t.working).spin(900))
+              .child(div().flex_1().min_w(0).text_size(13).font_semibold().child(task.name))
+              .child(div().flex_none().text_size(11).text_color(t.muted)
+                .child(`Task ${task.n}${task.steps ? ` \u00b7 ${task.checked}/${task.steps}` : ""}`)))
+            .when(phases.length > 0, (el) => el.child(h_flex().gap(6).items_center().text_size(11).children(phases.flatMap(([id, label], i) => [
+              ...(i ? [div().text_color(t.dim).child("\u203a")] : []),
+              id === this.phase ? div().px(8).py(1).rounded(9).bg(t.working).text_color(t.background).font_semibold().child(label)
+                : div().px(8).py(1).rounded(9).border_1().border_color(t.border).text_color(t.muted).child(label)]))))
+            .when(items.length > 0, (el) => el.child(v_flex().gap(5).children(items.map((it) => h_flex().gap(9).items_start()
+              .child(h_flex().flex_none().size(13).mt(2).rounded(3).border_1().border_color(it.checked ? t.working : t.dim).items_center().justify_center()
+                .when(it.checked, (el) => el.bg(t.working).child(svg(WC("check")).size(9).text_color(t.background))))
+              .child(div().flex_1().min_w(0).text_color(it.checked ? t.muted : t.foreground).child(plain(it.text))))))));
+        }
+        const done = task.state === "done";
+        const sha = done ? /\b(?=[0-9a-f]*\d)[0-9a-f]{7,40}\b/.exec(task.ledgerLine ?? "")?.[0].slice(0, 7) : null;
+        return more(v_flex().id(key)
+          .child(h_flex().id(`${key}-row`).min_h(28).py(4).px(4).gap(10).items_start().rounded(5)
+            .hover((h) => h.bg(t.hover)).on_click(click)
+            .child(div().pt(1).flex_none().child(done ? svg(ICON("done")).size(15).text_color(t.done) : svg(ICON("pending")).size(15).text_color(t.dim)))
+            .child(div().flex_1().min_w(0).text_size(13).text_color(done ? t.muted : t.foreground).child(task.name))
+            .when(Boolean(sha), (el) => el.child(this.mono(div().flex_none().px(6).py(1).rounded(4).bg(t.raised).text_size(10).text_color(t.muted)).child(sha ?? "")))
+            .when(!done && task.n === nextN, (el) => el.child(div().flex_none().pt(2).text_size(10).font_semibold().text_color(t.dim).child("NEXT")))
+            .when(!done, (el) => el.child(this.mono(div().flex_none().pt(2).text_size(10).text_color(t.dim)).child(String(task.n))))));
+      };
+    };
+    const head = (plan) => {
+      const done = plan.tasks.filter((x) => x.state === "done").length;
+      return v_flex().gap(8).pb(8)
+        .child(h_flex().gap(8).items_center()
+          .child(div().flex_1().min_w(0).text_size(15).font_semibold().child(plan.title))
+          .child(div().flex_none().text_size(12).text_color(t.muted).child(`${done} of ${plan.tasks.length} done`)))
+        .child(this.bar(t, plan.tasks.map((x) => x.state)));
+    };
+    if (d) {
+      const steps = a?.status === "working" ? (this.act?.steps ?? []) : [];
+      const live = [...steps].reverse().find((s) => s.running);
+      const state = d.tasks.length && d.tasks.every((x) => x.state === "done") ? "Done" : d.tasks.some((x) => x.state === "working") ? "Running" : d.started ? "Paused" : "Planned";
+      return [
+        ...(live ? [h_flex().id("plan-live").mb(12).px(10).py(7).gap(10).items_center().rounded(7).bg(t.surface).border_1().border_color(t.border)
+          .hover((h) => h.bg(t.hover)).on_click((_e, cx) => this.setTab("activity", cx))
+          .child(svg(SPINNER).flex_none().size(12).text_color(t.working).spin(900))
+          .child(div().flex_1().min_w(0).truncate().child(live.text))
+          .when(Boolean(live.at), (el) => el.child(this.mono(div().flex_none().text_size(10).text_color(t.working)).child(fmtDur(Date.now() - live.at, true))))
+          .child(svg(WC("chevron-right")).flex_none().size(12).text_color(t.dim))] : []),
+        head(d),
+        h_flex().pb(8).gap(8).items_center()
+          .child(this.mono(div().flex_1().min_w(0).truncate().text_size(10).text_color(t.dim)).child(d.file ? d.file.slice((repoOf(d.file) ?? "").length + 1) : ""))
+          .child(div().flex_none().px(5).py(1).rounded(4).border_1().border_color(t.border).text_size(10).text_color(t.muted).child(state)),
+        ...(d.tasks.length ? d.tasks.map(row(d)) : [div().text_color(t.dim).child("No \"### Task N:\" headings in the plan")]),
+      ];
+    }
+    if (rp) return [
+      v_flex().p(12).gap(4).rounded(8).border_1().border_dashed().border_color(t.input)
+        .child(head(rp))
+        .child(h_flex().gap(8).items_center()
+          .child(div().flex_1().min_w(0).text_size(11).text_color(t.muted).child(`Latest plan in ${basename(this.root)}. This session has not touched it.`))
+          .child(div().id("repo-plan").flex_none().px(9).py(3).rounded(5).border_1().border_color(t.input).text_size(11)
+            .hover((h) => h.bg(t.hover)).on_click((_e, cx) => { this.showRepo = !this.showRepo; cx.notify(); })
+            .child(this.showRepo ? "Hide tasks" : "Show tasks"))),
+      ...(this.showRepo ? [div().h(8), ...rp.tasks.map(row(rp))] : []),
+    ];
+    return [v_flex().py(40).px(24).gap(8).items_center()
+      .child(svg(ICON("list")).size(24).text_color(t.dim))
+      .child(div().text_size(13).font_semibold().child("This session has no plan"))
+      .when(Boolean(this.note), (el) => el.child(div().text_color(t.muted).child(this.note ?? "")))];
+  }
+
+  // Every agent, who needs you first. A click pins the panel to that agent.
+  renderAgents(t) {
+    if (!this.all) return [div().text_color(t.dim).child("Loading\u2026")];
+    if (!this.all.length) return [div().text_color(t.dim).child("No agents running")];
+    const cur = this.agent?.address;
+    return [
+      ...this.all.map(({ a, line, states }) => v_flex().id(`agent-${a.address}`).mb(10).p(12).gap(8).rounded(8).bg(t.surface).border_1()
+        .border_color(a.status === "blocked" ? t.blocked : a.address === cur ? t.input : t.border)
+        .hover((h) => h.bg(t.hover))
+        .on_click((_e, cx) => { this.pin = a.address; this.tab = "activity"; this.showAll = false; cx.notify(); this.refresh(cx); })
+        .child(h_flex().gap(8).items_center()
+          .child(this.indicator(t, a))
+          .child(div().flex_1().min_w(0).truncate().font_semibold().child(a.title || a.tab_name || a.address))
+          .when(a.address === cur, (el) => el.child(div().flex_none().px(7).rounded(9).border_1().border_color(t.input).text_size(10).text_color(t.muted).child("Following")))
+          .child(div().flex_none().text_size(11).text_color(t[a.status] ?? t.muted).child(statusText(a))))
+        .when(Boolean(line), (el) => el.child(div().truncate().text_color(a.status === "blocked" ? t.foreground : t.muted).child(line ?? "")))
+        .when(Boolean(states), (el) => el.child(h_flex().gap(10).items_center()
+          .child(div().flex_1().child(this.bar(t, states ?? [], 5)))
+          .child(div().flex_none().text_size(11).text_color(t.muted).child(`${(states ?? []).filter((s) => s === "done").length}/${(states ?? []).length}`))))
+        .child(this.mono(div().text_size(10).text_color(t.muted)).child([a.space_name, branchOf(a)].filter(Boolean).join(" / ")))),
+      div().text_size(11).text_color(t.dim).child("Sorted by who needs you first. Click a card to follow that agent."),
+    ];
   }
 
   renderPanel() {
     const t = theme();
-    const d = this.data, rp = d ? null : this.repoPlan;
+    const d = this.data, a = this.agent, list = agents();
     const { done, total } = this.counts();
-    const row = (plan) => (task) => {
-      const icon = task.state === "done" ? svg(ICON("done")).size(15).text_color(t.dim)
-        : task.state === "working" ? svg(SPINNER).size(15).text_color(t.working).spin(900)
-        : svg(ICON("pending")).size(15).text_color(t.dim);
-      const key = `task-${plan.file}-${task.n}`, open = this.expanded.has(key);
-      return v_flex().id(key)
-        .child(h_flex().id(`${key}-row`).min_h(28).py(4).px(4).gap(10).items_start().rounded(5)
-          .hover((h) => h.bg(t.hover)).on_click((_e, cx) => this.toggle(key, cx, task.report))
-          .child(div().pt(1).flex_none().child(icon))
-          .child(div().flex_1().min_w(0).text_size(13)
-            .text_color(task.state === "done" ? t.muted : t.foreground)
-            .child(task.name))
-          .when(task.state !== "done" && task.checked > 0, (el) => el.child(div().flex_none().pt(1).text_size(11).text_color(t.dim)
-            .child(`${task.checked}/${task.steps}`))))
-        .when(open, (el) => el.child(this.detail(t, `${key}-md`, this.taskMarkdown(task))));
-    };
+    const needs = list.filter((x) => x.status === "blocked").length;
+    const tab = (id, label, count, color) => h_flex().id(`tab-${id}`).h(22).px(9).gap(5).items_center().rounded(5).text_size(11).font_medium()
+      .text_color(this.tab === id ? t.foreground : t.muted).when(this.tab === id, (el) => el.bg(t.selected))
+      .hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.setTab(id, cx))
+      .child(label)
+      .when(Boolean(count), (el) => el.child(this.mono(div().text_size(10).text_color(color ?? t.dim)).child(String(count))));
     const close = h_flex().id("tasks-close").size(22).items_center().justify_center().rounded(5).text_color(t.muted)
       .hover((s) => s.bg(t.hover)).on_click(() => run("layout.hide", { id: "panel" }))
       .child(svg("mods/pane/close.svg").size(12));
+    const body = this.tab === "agents" ? this.renderAgents(t) : this.tab === "plan" ? this.renderPlan(t) : this.renderActivity(t);
+    const where = a ? [a.space_name, branchOf(a)].filter(Boolean).join(" / ") : this.root ? basename(this.root) : "";
+    const left = this.tab === "agents" ? `${list.length} agent${list.length === 1 ? "" : "s"}`
+      : this.tab === "plan" && d?.file ? `${basename(repoOf(d.file) ?? "")} / ${basename(d.file)}` : where;
+    const right = this.tab === "agents" ? (needs ? `${needs} need${needs === 1 ? "s" : ""} you` : "")
+      : this.tab === "plan" ? (total ? `${done}/${total} done` : "")
+      : this.act ? `${this.act.turn.steps}${this.act.turn.seen ? "" : "+"} steps` : "";
     return v_flex().id("root").size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border)
       .text_size(12).text_color(t.foreground)
-      .child(h_flex().h(42).flex_none().px(14).gap(8).items_center().border_b(1).border_color(t.border)
+      .child(h_flex().h(42).flex_none().px(14).gap(12).items_center().border_b(1).border_color(t.border)
         .child(div().text_size(13).font_semibold().child("Tasks"))
-        .when(Boolean(d), (el) => el.child(div().px(5).py(1).rounded(4).border_1().border_color(t.border).text_size(10).text_color(t.muted)
-          .child(total && done === total ? "Done" : d.tasks.some((x) => x.state === "working") ? "Running" : d.started ? "Paused" : "Planned")))
+        .child(h_flex().p(2).gap(2).rounded(7).bg(t.chrome)
+          .child(tab("activity", "Activity"))
+          .child(tab("plan", "Plan", total ? `${done}/${total}` : ""))
+          .child(tab("agents", "Agents", list.length, needs ? t.blocked : null)))
         .child(div().flex_1())
         .child(close))
-      .child(v_flex().id("tasks-body").flex_1().min_h(0).overflow_y_scrollbar().p(14).gap(2)
-        .when(Boolean(this.agent), (el) => el.child(this.renderAgent(t)))
-        .child(div().pb(6).text_size(11).font_semibold().text_color(t.dim).child("PLAN"))
-        .when(Boolean(d), (el) => el
-          .child(div().pb(6).text_size(12).font_semibold().text_color(t.muted).child(d.title))
-          .when(!d.tasks.length, (el) => el.child(div().text_color(t.dim).child("No \"### Task N:\" headings in the plan")))
-          .children(d.tasks.map(row(d))))
-        .when(!d && Boolean(rp), (el) => el
-          .child(h_flex().id("repo-plan").min_h(28).py(4).px(4).gap(8).items_start().rounded(5)
-            .hover((h) => h.bg(t.hover)).on_click((_e, cx) => { this.showRepo = !this.showRepo; cx.notify(); })
-            .child(div().flex_none().w(12).text_color(t.dim).child(this.showRepo ? "\u25be" : "\u25b8"))
-            .child(div().flex_1().min_w(0).text_size(12).text_color(t.muted)
-              .child(`No plan in this session. Latest in ${basename(this.root)}: ${rp.title}`))
-            .child(div().flex_none().text_size(11).text_color(t.dim)
-              .child(`${rp.tasks.filter((x) => x.state === "done").length}/${rp.tasks.length}`)))
-          .when(this.showRepo, (el) => el.children(rp.tasks.map(row(rp)))))
-        .when(!d && !rp, (el) => el.child(div().text_color(t.dim)
-          .child(this.agent && !this.session ? (this.note ?? "") : this.note ? `No plan in this session. ${this.note}` : ""))))
+      .when(this.tab !== "agents" && Boolean(a), (el) => el.child(this.renderStrip(t)))
+      .child(v_flex().id(`tasks-body-${this.tab}`).flex_1().min_h(0).overflow_y_scrollbar().p(14).children(body))
       .child(h_flex().flex_none().px(14).h(36).items_center().gap(8).border_t(1).border_color(t.border).text_size(11).text_color(t.muted)
-        .child(div().flex_1().min_w(0).truncate().child(d?.file ? `${basename(repoOf(d.file) ?? "")} / ${basename(d.file)}` : (this.root ? basename(this.root) : "")))
-        .when(total > 0, (el) => el.child(`${done}/${total} done`)));
+        .child(div().flex_1().min_w(0).truncate().child(left))
+        .when(Boolean(right), (el) => el.child(div().flex_none().text_color(this.tab === "agents" ? t.blocked : t.dim).child(right))));
   }
 }
