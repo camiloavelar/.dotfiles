@@ -306,7 +306,8 @@ function mention(found, d, base, seq) {
       const sdd = /^(.*\/\.superpowers\/sdd)(\/[^/]+)?$/.exec(path);
       if (sdd && (!sdd[2] || /\.(md|diff)$|^\/(plan-path|\.gitignore)$/.test(sdd[2]))) path = sdd[1];
       const prev = found.get(path);
-      found.set(path, { score: Math.max(prev?.score ?? 0, score), seq });
+      // seq: the last time the session owned it (wrote, ran, handed off); a later read doesn't count.
+      found.set(path, { score: Math.max(prev?.score ?? 0, score), seq: score >= 2 || !prev ? seq : prev.seq });
       added = true;
     }
   };
@@ -555,7 +556,7 @@ export default class Tasks extends View {
     }
   }
 
-  // The plan the session owns most ({plan} or {dir}); recomputed when new paths showed up.
+  // The plan the session owned last ({plan} or {dir}); recomputed when new paths showed up.
   async sessionPlan(st) {
     if (!st.planDirty) return st.want;
     const best = new Map(); // plan path -> { score, seq, dir }
@@ -576,7 +577,8 @@ export default class Tasks extends View {
         dir: dir ?? prev?.dir ?? null,
       });
     }
-    const top = [...best].sort((a, b) => b[1].score - a[1].score || b[1].seq - a[1].seq)[0];
+    // The one it owned last: a plan it wrote and handed off since replaces an older SDD run.
+    const top = [...best].sort((a, b) => b[1].seq - a[1].seq || b[1].score - a[1].score)[0];
     st.want = top ? (top[1].dir ? { plan: top[0], dir: top[1].dir } : { plan: top[0] }) : null;
     st.planDirty = false;
     return st.want;
