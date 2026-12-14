@@ -9,7 +9,7 @@
 // who needs you first; a click pins the panel to one.
 // props {panel: true}: side panel card. props {compact: true}: tab bar chip that opens the panel.
 import { View, div, svg } from "gpui-kit";
-import { v_flex, h_flex, TextView } from "gpui-base";
+import { v_flex, h_flex, TextView, ScrollHandle } from "gpui-base";
 import { spaces, panes, focused, agents, exec, home, readTextFile, watchFolder, theme, props, layout, run, shared, setShared, settings } from "herdr";
 
 const POLL_MS = 3000;
@@ -191,7 +191,6 @@ async function load(root, want = null, active = null) {
   return { title, file: pick.plan, started: Boolean(pick.ledger), tasks };
 }
 
-const STEPS = 8; // activity rows shown until "earlier steps" is opened
 const plain = (l) => l.replace(/\*\*|__|`/g, "").replace(/^#+\s+/, "").replace(/^[-*]\s+/, "").replace(/\[([^\]]+)\]\([^)]+\)/g, "$1");
 const oneLine = (text, max = 160) => {
   const l = plain(String(text ?? "").split("\n").map((x) => x.trim()).find(Boolean) ?? "");
@@ -257,7 +256,7 @@ function inputDetail(x) {
 const resultText = (r) => (typeof r.content === "string" ? r.content
   : Array.isArray(r.content) ? r.content.filter((c) => c.type === "text").map((c) => c.text).join("\n") : "");
 
-const KEEP = 40;               // steps kept per turn (STEPS shown)
+const KEEP = 200;              // steps kept per turn
 const TURNS = 10;              // earlier turns kept per session
 const TAIL_BYTES = 2 * 1024 * 1024; // how far back the first read of a log starts
 
@@ -291,11 +290,11 @@ function consume(st, d) {
     const t = userText(d);
     // A prompt starts a turn: the timeline and its counts are the turn's.
     if (t) {
-      // The turn that ends here is kept, folded, above the new one.
+      // The turn that ends here stays in the list, above the new one.
       if (st.steps.length && (st.turn.seen || st.turn.steps)) {
         for (const s of st.steps) s.running = false;
         st.turns.push({ key: `turn-${at}-${st.turns.length}`, prompt: st.turn.prompt, at: st.turn.at, endAt: before,
-          steps: st.steps, count: st.turn.steps, seen: st.turn.seen });
+          steps: st.steps, count: st.turn.steps, errors: st.turn.errors, seen: st.turn.seen });
         if (st.turns.length > TURNS) st.turns.shift();
       }
       st.prompt = oneLine(t, 400); st.steps = []; st.open = new Map();
@@ -402,7 +401,8 @@ export default class Tasks extends View {
     this.sessions = new Map();  // sessionId -> incremental log state
     this.expanded = new Set(); this.reports = new Map(); // report path -> text
     this.showRepo = false;
-    this.tab = "activity"; this.pin = null; this.all = null; this.showAll = false; this.showTurns = false; this.phase = null;
+    this.tab = "activity"; this.pin = null; this.all = null; this.phase = null;
+    this.scroll = ScrollHandle.new(); // the Activity list: kept at its end while new steps come in
     // The tab bar remembers each space's open panel, but only panels listed here.
     const panels = shared("workspace.panels");
     if (props()?.panel && Array.isArray(panels) && !panels.includes("tasks")) setShared("workspace.panels", [...panels, "tasks"]);
@@ -413,9 +413,13 @@ export default class Tasks extends View {
   // The agent to follow: the one pinned in the Agents tab, else the focused terminal if it's one,
   // else the first in the focused tab.
   followed() {
+    return (this.pin && agents().find((a) => a.address === this.pin)) || this.natural();
+  }
+
+  // The agent the panel follows with nothing pinned.
+  natural() {
     const f = focused(), list = agents();
-    return (this.pin && list.find((a) => a.address === this.pin))
-      || list.find((a) => a.address === f?.terminal || a.address === f?.agent)
+    return list.find((a) => a.address === f?.terminal || a.address === f?.agent)
       || list.find((a) => a.tab === f?.tab) || null;
   }
 
@@ -784,18 +788,26 @@ export default class Tasks extends View {
       .child(div().flex_1().min_w(0).truncate().font_semibold().child(a.title || a.tab_name || a.address))
       .when(Boolean(branch), (el) => el.child(this.mono(div().flex_none().max_w(170).truncate().px(6).py(1).rounded(4)
         .border_1().border_color(t.border).text_size(10).text_color(t.muted)).child(branch ?? "")))
-      .when(this.pin === a.address, (el) => el.child(h_flex().id("unpin").flex_none().size(20).items_center().justify_center().rounded(5)
-        .text_color(t.muted).hover((s) => s.bg(t.hover))
-        .on_click((_e, cx) => { this.pin = null; cx.notify(); this.refresh(cx); })
-        .child(svg(WC("pin-off")).size(12))))
       .child(sp ? h_flex().flex_none().gap(6).items_center().text_size(11)
           .child(h_flex().gap(5).items_center().child(this.glyph()).child(this.shimmer(sp.verb)))
           .when(Boolean(sp.time || sp.tokens), (el) => el.child(div().text_color(t.muted).child([sp.time, sp.tokens].filter(Boolean).join(" \u00b7 "))))
         : div().flex_none().text_size(11).text_color(t[a.status] ?? t.muted).child(statusText(a)));
   }
 
-  // The turn as a timeline: the prompt, each step with its tool and time, and, once the agent
-  // stops, what the turn took.
+  // Shown while the panel is pinned to an agent other than the one it would follow by focus.
+  renderPinned(t) {
+    const nat = this.natural();
+    return h_flex().flex_none().px(14).py(6).gap(8).items_center().border_b(1).border_color(t.border).bg(t.selected)
+      .child(svg(WC("pin")).flex_none().size(12).text_color(t.accent))
+      .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.muted)
+        .child(nat ? `Pinned. Focused agent: ${nat.title || nat.tab_name || nat.address}` : "Pinned to this agent"))
+      .child(div().id("unpin").flex_none().px(8).py(2).rounded(5).bg(t.accent).text_size(11).font_semibold().text_color(t.accent_foreground)
+        .on_click((_e, cx) => { this.pin = null; cx.notify(); this.refresh(cx); })
+        .child(nat ? "Back to focused" : "Unpin"));
+  }
+
+  // The session as one scrolling timeline, turn after turn, opened on the current one: the prompt,
+  // each step with its tool and time, and, once the turn is over, what it took.
   renderActivity(t) {
     const a = this.agent, act = this.act;
     const say = (text) => [div().text_color(t.dim).child(text)];
@@ -803,9 +815,6 @@ export default class Tasks extends View {
     if (a.app !== "claude-code") return say(`${a.program?.name ?? a.app ?? "Agent"}: activity is only read for Claude Code`);
     if (!act) return say("No session log found");
     const working = a.status === "working", blocked = a.status === "blocked";
-    const turn = act.steps;
-    const hidden = this.showAll ? 0 : Math.max(0, turn.length - STEPS);
-    const shown = hidden ? turn.slice(-STEPS) : turn;
     const box = (inner) => h_flex().flex_none().size(20).mt(3).rounded(5).bg(t.raised).items_center().justify_center().child(inner);
     const rail = (mark, line) => v_flex().flex_none().w(20).items_center().child(mark)
       .when(line, (el) => el.child(div().flex_1().w(1).mt(3).bg(t.border)));
@@ -828,47 +837,29 @@ export default class Tasks extends View {
             .text_color(live ? t.working : wait ? t.blocked : t.dim)).child(time))))
         .when(open, (el) => el.child(this.detail(t, `step-md-${st.key}`, this.stepMarkdown(st))));
     };
-    const out = [];
-    const chevron = (open) => h_flex().flex_none().w(20).justify_center().child(svg(WC(open ? "chevron-down" : "chevron-right")).size(12));
-    // Earlier turns: one line, opening to a line per turn, each opening to its steps.
-    if (act.turns.length) {
-      out.push(h_flex().id("turns").min_h(24).px(4).mb(this.showTurns ? 2 : 8).gap(10).items_center().rounded(5)
-        .text_size(11).text_color(t.dim).hover((h) => h.bg(t.hover))
-        .on_click((_e, cx) => { this.showTurns = !this.showTurns; cx.notify(); })
-        .child(chevron(this.showTurns))
-        .child(`${act.turns.length} earlier turn${act.turns.length === 1 ? "" : "s"}`));
-      if (this.showTurns) {
-        for (const tn of act.turns) {
-          const open = this.expanded.has(tn.key);
-          out.push(h_flex().id(tn.key).min_h(26).px(4).gap(10).items_center().rounded(5).hover((h) => h.bg(t.hover))
-            .on_click((_e, cx) => this.toggle(tn.key, cx))
-            .child(chevron(open).text_color(t.dim))
-            .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(tn.prompt ?? "Earlier steps"))
-            .child(div().flex_none().text_size(11).text_color(t.dim).child(`${tn.count}${tn.seen ? "" : "+"} steps`))
-            .when(Boolean(tn.at), (el) => el.child(this.mono(div().flex_none().text_size(10).text_color(t.dim)).child(clock(tn.at)))));
-          if (open) out.push(v_flex().pl(10).pb(6).children(tn.steps.map((st, i) => row(st, i, tn.steps, false))));
-        }
-        out.push(div().h(8));
-      }
+    // One list, oldest turn first: each turn is its prompt, its steps and, once over, what it took.
+    // The current turn fills the view (its prompt at the top, earlier turns a scroll up), so it is
+    // at least as tall as the view; the empty last item is what the list scrolls to.
+    const out = [], now = [];
+    const turns = [...act.turns, { key: "now", prompt: act.prompt, at: act.turn.at, endAt: act.lastAt, steps: act.steps,
+      count: act.turn.steps, errors: act.turn.errors, seen: act.turn.seen, now: true }];
+    for (const tn of turns) {
+      const to = tn.now ? now : out;
+      if (tn.prompt) to.push(v_flex().mb(10).px(12).py(9).gap(3).rounded(8).bg(t.surface).border_1().border_color(t.border)
+        .child(h_flex().gap(8).text_size(10).text_color(t.dim)
+          .child(div().font_semibold().child("YOU"))
+          .when(Boolean(tn.at), (el) => el.child(clock(tn.at))))
+        .child(div().text_size(13).child(tn.prompt)));
+      to.push(...tn.steps.map((st, i) => row(st, i, tn.steps, false)));
+      if (tn.count && !(tn.now && (working || blocked))) to.push(h_flex().mt(6).mb(tn.now ? 0 : 18).pt(8).px(4).gap(10).items_center()
+        .border_t(1).border_color(t.border).text_size(11).text_color(t.muted)
+        .child(div().flex_1().child(`${tn.count}${tn.seen ? "" : "+"} step${tn.count === 1 && tn.seen ? "" : "s"}`))
+        .child(tn.errors ? div().text_color(t.blocked).child(`${tn.errors} failed`)
+          : h_flex().gap(4).items_center().text_color(t.done).child(svg(WC("check")).size(11)).child("no errors"))
+        .when(Boolean(tn.at && tn.endAt), (el) => el.child(this.mono(div().text_size(10).text_color(t.dim)).child(fmtDur(tn.endAt - tn.at)))));
+      else if (!tn.now) to.push(div().h(18));
     }
-    if (act.prompt) out.push(v_flex().mb(10).px(12).py(9).gap(3).rounded(8).bg(t.surface).border_1().border_color(t.border)
-      .child(h_flex().gap(8).text_size(10).text_color(t.dim)
-        .child(div().font_semibold().child("YOU"))
-        .when(Boolean(act.turn.at), (el) => el.child(clock(act.turn.at))))
-      .child(div().text_size(13).child(act.prompt)));
-    if (turn.length > STEPS) out.push(h_flex().id("earlier").min_h(24).px(4).mb(4).gap(10).items_center().rounded(5)
-      .text_size(11).text_color(t.dim).hover((h) => h.bg(t.hover))
-      .on_click((_e, cx) => { this.showAll = !this.showAll; cx.notify(); })
-      .child(chevron(this.showAll))
-      .child(this.showAll ? `Show only the last ${STEPS} steps` : `${hidden} earlier steps in this turn`));
-    out.push(...shown.map((st, i) => row(st, i, shown, false)));
-    // Once the agent stops: what the turn took.
-    if (!working && !blocked && act.turn.steps) out.push(h_flex().mt(6).pt(8).px(4).gap(10).items_center().border_t(1).border_color(t.border)
-      .text_size(11).text_color(t.muted)
-      .child(div().flex_1().child(`${act.turn.steps}${act.turn.seen ? "" : "+"} step${act.turn.steps === 1 && act.turn.seen ? "" : "s"}`))
-      .child(act.turn.errors ? div().text_color(t.blocked).child(`${act.turn.errors} failed`)
-        : h_flex().gap(4).items_center().text_color(t.done).child(svg(WC("check")).size(11)).child("no errors"))
-      .when(Boolean(act.turn.at && act.lastAt), (el) => el.child(this.mono(div().text_size(10).text_color(t.dim)).child(fmtDur(act.lastAt - act.turn.at)))));
+    out.push(v_flex().min_h(Math.max(0, this.scroll.viewport_size().height - 28)).children(now), div());
     return out;
   }
 
@@ -957,14 +948,17 @@ export default class Tasks extends View {
     if (!this.all) return [div().text_color(t.dim).child("Loading\u2026")];
     if (!this.all.length) return [div().text_color(t.dim).child("No agents running")];
     const cur = this.agent?.address;
+    // The agent Herdr has focused, read live: it can differ from the one this panel follows.
+    const focus = agents().find((x) => x.focused)?.address;
     return [
-      ...this.all.map(({ a, line, states }) => v_flex().id(`agent-${a.address}`).mb(10).p(12).gap(8).rounded(8).bg(t.surface).border_1()
-        .border_color(a.status === "blocked" ? t.blocked : a.address === cur ? t.input : t.border)
+      ...this.all.map(({ a, line, states }) => v_flex().id(`agent-${a.address}`).mb(10).p(12).gap(8).rounded(8).bg(a.address === focus ? t.selected : t.surface).border_1()
+        .border_color(a.address === focus ? t.accent : a.status === "blocked" ? t.blocked : a.address === cur ? t.input : t.border)
         .hover((h) => h.bg(t.hover))
-        .on_click((_e, cx) => { this.pin = a.address; this.tab = "activity"; this.showAll = false; cx.notify(); this.refresh(cx); })
+        .on_click((_e, cx) => { this.pin = a.address; this.tab = "activity"; cx.notify(); this.refresh(cx); })
         .child(h_flex().gap(8).items_center()
           .child(this.indicator(t, a))
           .child(div().flex_1().min_w(0).truncate().font_semibold().child(a.title || a.tab_name || a.address))
+          .when(a.address === focus, (el) => el.child(div().flex_none().px(7).rounded(9).bg(t.accent).text_size(10).font_semibold().text_color(t.accent_foreground).child("Focused")))
           .when(a.address === cur, (el) => el.child(div().flex_none().px(7).rounded(9).border_1().border_color(t.input).text_size(10).text_color(t.muted).child("Following")))
           .child(div().flex_none().text_size(11).text_color(t[a.status] ?? t.muted).child(statusText(a))))
         .when(Boolean(line), (el) => el.child(div().truncate().text_color(a.status === "blocked" ? t.foreground : t.muted).child(line ?? "")))
@@ -990,13 +984,20 @@ export default class Tasks extends View {
       .hover((s) => s.bg(t.hover)).on_click(() => run("layout.hide", { id: "panel" }))
       .child(svg("mods/pane/close.svg").size(12));
     const body = this.tab === "agents" ? this.renderAgents(t) : this.tab === "plan" ? this.renderPlan(t) : this.renderActivity(t);
+    // Activity follows its newest step: if the list was at its end (or shows another agent now), it goes to the new end.
+    const follow = this.tab === "activity", sc = this.scroll;
+    if (follow && body.length) {
+      const atEnd = sc.offset().y + sc.viewport_size().height >= sc.content_size().height - 1;
+      if (atEnd || this.scrolled !== a?.address) sc.scroll_to_item(body.length - 1);
+      this.scrolled = a?.address;
+    }
     const where = a ? [a.space_name, branchOf(a)].filter(Boolean).join(" / ") : this.root ? basename(this.root) : "";
     const left = this.tab === "agents" ? `${list.length} agent${list.length === 1 ? "" : "s"}`
       : this.tab === "plan" && d?.file ? `${basename(repoOf(d.file) ?? "")} / ${basename(d.file)}` : where;
     const right = this.tab === "agents" ? (needs ? `${needs} need${needs === 1 ? "s" : ""} you` : "")
       : this.tab === "plan" ? (total ? `${done}/${total} done` : "")
-      : this.act ? `${this.act.turn.steps}${this.act.turn.seen ? "" : "+"} steps` : "";
-    return v_flex().id("root").size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border)
+      : this.act ? `${this.act.turn.steps}${this.act.turn.seen ? "" : "+"} step${this.act.turn.steps === 1 && this.act.turn.seen ? "" : "s"}` : "";
+    return v_flex().id("root").on_size_change((_size, cx) => cx.notify()).size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border)
       .text_size(12).text_color(t.foreground)
       .child(h_flex().h(42).flex_none().px(14).gap(12).items_center().border_b(1).border_color(t.border)
         .child(div().text_size(13).font_semibold().child("Tasks"))
@@ -1007,7 +1008,9 @@ export default class Tasks extends View {
         .child(div().flex_1())
         .child(close))
       .when(this.tab !== "agents" && Boolean(a), (el) => el.child(this.renderStrip(t)))
-      .child(v_flex().id(`tasks-body-${this.tab}`).flex_1().min_h(0).overflow_y_scrollbar().p(14).children(body))
+      .when(this.tab !== "agents" && Boolean(a) && a.address === this.pin && this.natural()?.address !== this.pin, (el) => el.child(this.renderPinned(t)))
+      .child(v_flex().id(`tasks-body-${this.tab}`).flex_1().min_h(0).overflow_y_scrollbar()
+        .when(follow, (el) => el.track_scroll(sc)).p(14).children(body))
       .child(h_flex().flex_none().px(14).h(36).items_center().gap(8).border_t(1).border_color(t.border).text_size(11).text_color(t.muted)
         .child(div().flex_1().min_w(0).truncate().child(left))
         .when(Boolean(right), (el) => el.child(div().flex_none().text_color(this.tab === "agents" ? t.blocked : t.dim).child(right))));
